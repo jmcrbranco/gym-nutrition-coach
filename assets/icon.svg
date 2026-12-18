@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Gym and Nutrition Coach">
+  <rect width="512" height="512" rx="96" fill="#0d1114" />
+  <rect x="36" y="36" width="440" height="440" rx="72" fill="#151b20" stroke="#28323c" stroke-width="8" />
+  <g fill="#32d583">
+    <rect x="116" y="196" width="38" height="120" rx="12" />
+    <rect x="164" y="164" width="34" height="184" rx="12" />
+    <rect x="206" y="236" width="100" height="40" rx="10" />
+    <rect x="314" y="164" width="34" height="184" rx="12" />
+    <rect x="358" y="196" width="38" height="120" rx="12" />
+  </g>
+</svg>

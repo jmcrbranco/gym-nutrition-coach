@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Gym &amp; Nutrition Coach — Core Unit Tests</title>
+    <style>
+      body {
+        font-family: system-ui, -apple-system, sans-serif;
+        background: #0e1114;
+        color: #f2f5f7;
+        margin: 0;
+        padding: 1.5rem;
+        line-height: 1.5;
+      }
+      h1 {
+        font-size: 1.25rem;
+        margin: 0 0 0.75rem;
+      }
+      #summary {
+        padding: 0.75rem 1rem;
+        border-radius: 8px;
+        font-weight: 600;
+        margin-bottom: 1rem;
+      }
+      .pass {
+        background: #132d23;
+        color: #4ee3a9;
+        border: 1px solid #225c44;
+      }
+      .fail {
+        background: #33191c;
+        color: #ff8a93;
+        border: 1px solid #6b2b32;
+      }
+      ul {
+        list-style: none;
+        padding: 0;
+        margin: 0;
+        display: grid;
+        gap: 0.5rem;
+      }
+      li {
+        padding: 0.6rem 0.85rem;
+        border-radius: 6px;
+        background: #161b20;
+        border: 1px solid #2a333d;
+        font-size: 0.92rem;
+      }
+      li.ok {
+        border-left: 4px solid #38d39f;
+      }
+      li.err {
+        border-left: 4px solid #ff6b78;
+      }
+      pre {
+        margin: 0.4rem 0 0;
+        color: #ff8a93;
+        white-space: pre-wrap;
+        font-size: 0.82rem;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Core Unit Test Runner</h1>
+    <div id="summary" role="status">Running tests...</div>
+    <ul id="results"></ul>
+    <script type="module" src="./core.test.js"></script>
+  </body>
+</html>
