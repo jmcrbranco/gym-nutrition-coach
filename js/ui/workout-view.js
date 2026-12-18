@@ -1,18 +1,37 @@
 import { toLocalDateKey } from '../core/schema.js';
+import { clearWorkoutDraft, saveWorkoutDraft } from '../core/storage.js';
 import {
+  addExerciseToDraft,
   buildWorkoutDraft,
   calculateWorkoutStats,
+  removeExerciseFromDraft,
   stepWeight,
   suggestNextWorkoutId,
+  swapExerciseInDraft,
 } from '../core/workout-helpers.js';
 
 let restInterval = null;
-let restRemaining = 0;
+let restEndTime = 0;
 let restRunning = false;
+let audioCtx = null;
+let swapOpenIndex = null;
+let addExerciseOpen = false;
+
+const QUICK_SWAP_IDEAS = [
+  'Dumbbell Bench Press',
+  'Cable Chest Fly',
+  'Seated Cable Row',
+  'Dumbbell Shoulder Press',
+  'Goblet Squat',
+  'Leg Press Machine',
+  'Romanian DB Deadlift (Light)',
+  'Hammer Curl',
+];
 
 function formatClock(sec) {
-  const mins = Math.floor(sec / 60);
-  const rem = sec % 60;
+  const safe = Math.max(0, Math.ceil(sec));
+  const mins = Math.floor(safe / 60);
+  const rem = safe % 60;
   return `${mins}:${String(rem).padStart(2, '0')}`;
 }
 
@@ -23,9 +42,55 @@ function parseNullableNumber(val) {
   return Number.isFinite(num) && num >= 0 ? num : null;
 }
 
-export function renderWorkoutView(container, { ctx, persist, rerender }) {
+function unlockAudio() {
+  try {
+    const AudioCtor = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtor) return;
+    if (!audioCtx) audioCtx = new AudioCtor();
+    if (audioCtx.state === 'suspended') {
+      audioCtx.resume().catch(() => {});
+    }
+  } catch {
+    // Audio optional
+  }
+}
+
+function triggerRestDoneAlert(soundEnabled) {
+  if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+    try {
+      navigator.vibrate([180, 80, 180]);
+    } catch {
+      // Vibration optional
+    }
+  }
+  if (!soundEnabled) return;
+  try {
+    unlockAudio();
+    if (!audioCtx) return;
+    const now = audioCtx.currentTime;
+    const notes = [880, 1174.66]; // Crisp two-tone A5 -> D6 chime
+    notes.forEach((freq, idx) => {
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + idx * 0.16);
+      gain.gain.setValueAtTime(0.001, now + idx * 0.16);
+      gain.gain.exponentialRampToValueAtTime(0.16, now + idx * 0.16 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.16 + 0.22);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(now + idx * 0.16);
+      osc.stop(now + idx * 0.16 + 0.24);
+    });
+  } catch {
+    // Audio optional
+  }
+}
+
+export function renderWorkoutView(container, { ctx, persist, rerender, flashStatus }) {
   const { state } = ctx;
   const unit = state.settings.weightUnit;
+  const soundEnabled = state.settings.soundEnabled !== false;
   const workouts = state.plan.workouts || [];
   const suggestedId = suggestNextWorkoutId(state.plan, state.workoutLogs);
 
@@ -40,13 +105,19 @@ export function renderWorkoutView(container, { ctx, persist, rerender }) {
   // Ensure an active draft exists
   if (
     !ctx.activeWorkoutDraft ||
-    !workouts.some((w) => w.id === ctx.activeWorkoutDraft.workoutId)
+    !Array.isArray(ctx.activeWorkoutDraft.exercises) ||
+    ctx.activeWorkoutDraft.exercises.length === 0
   ) {
     const template = workouts.find((w) => w.id === suggestedId) || workouts[0];
     ctx.activeWorkoutDraft = buildWorkoutDraft(template, state.workoutLogs, toLocalDateKey());
+    saveWorkoutDraft(ctx.activeWorkoutDraft);
   }
 
   const draft = ctx.activeWorkoutDraft;
+  const persistDraft = (msg = 'Draft saved') => {
+    saveWorkoutDraft(draft);
+    if (flashStatus) flashStatus(msg);
+  };
 
   // 1. Split Picker
   const pickerCard = document.createElement('section');
@@ -78,7 +149,17 @@ export function renderWorkoutView(container, { ctx, persist, rerender }) {
     chip.append(nameEl, hintEl);
     chip.addEventListener('click', () => {
       if (draft.workoutId === w.id) return;
+      const stats = calculateWorkoutStats(draft.exercises);
+      if (
+        stats.completedSets > 0 &&
+        !window.confirm(`Switch to ${w.name.split(' (')[0]}? Your ${stats.completedSets} checked set(s) in this unsaved draft will be replaced.`)
+      ) {
+        return;
+      }
+      swapOpenIndex = null;
+      addExerciseOpen = false;
       ctx.activeWorkoutDraft = buildWorkoutDraft(w, state.workoutLogs, toLocalDateKey());
+      saveWorkoutDraft(ctx.activeWorkoutDraft);
       rerender();
     });
     pickerGrid.appendChild(chip);
@@ -94,7 +175,7 @@ export function renderWorkoutView(container, { ctx, persist, rerender }) {
   }
   container.appendChild(pickerCard);
 
-  // 2. Rest Timer Bar
+  // 2. Wall-Clock Rest Timer Bar + Sound/Vibration Toggle
   const restBar = document.createElement('section');
   restBar.className = 'rest-bar';
   restBar.setAttribute('aria-label', 'Rest timer');
@@ -102,25 +183,41 @@ export function renderWorkoutView(container, { ctx, persist, rerender }) {
   const clockEl = document.createElement('span');
   clockEl.className = 'rest-clock tabular';
 
-  const startRest = (seconds) => {
-    if (restInterval) clearInterval(restInterval);
-    restRemaining = seconds;
-    restRunning = true;
-    clockEl.textContent = formatClock(restRemaining);
-    restInterval = setInterval(() => {
-      restRemaining = Math.max(0, restRemaining - 1);
-      clockEl.textContent = restRemaining === 0 ? 'GO!' : formatClock(restRemaining);
-      if (restRemaining === 0) {
-        clearInterval(restInterval);
-        restInterval = null;
-        restRunning = false;
-      }
-    }, 1000);
+  const updateClockDisplay = () => {
+    if (!restRunning) {
+      clockEl.textContent = formatClock(state.settings.defaultRestSeconds || 90);
+      return;
+    }
+    const remainingSec = Math.ceil((restEndTime - Date.now()) / 1000);
+    if (remainingSec <= 0) {
+      clearInterval(restInterval);
+      restInterval = null;
+      restRunning = false;
+      clockEl.textContent = 'GO!';
+      triggerRestDoneAlert(state.settings.soundEnabled !== false);
+    } else {
+      clockEl.textContent = formatClock(remainingSec);
+    }
   };
 
-  clockEl.textContent = restRunning
-    ? formatClock(restRemaining)
-    : formatClock(state.settings.defaultRestSeconds || 90);
+  const startRest = (seconds) => {
+    unlockAudio();
+    if (restInterval) clearInterval(restInterval);
+    restEndTime = Date.now() + seconds * 1000;
+    restRunning = true;
+    updateClockDisplay();
+    restInterval = setInterval(updateClockDisplay, 500);
+  };
+
+  if (restRunning) {
+    if (restInterval) clearInterval(restInterval);
+    updateClockDisplay();
+    if (restRunning) {
+      restInterval = setInterval(updateClockDisplay, 500);
+    }
+  } else {
+    clockEl.textContent = formatClock(state.settings.defaultRestSeconds || 90);
+  }
 
   const presetWrap = document.createElement('div');
   presetWrap.className = 'rest-presets';
@@ -133,6 +230,20 @@ export function renderWorkoutView(container, { ctx, persist, rerender }) {
     presetWrap.appendChild(btn);
   });
 
+  const soundBtn = document.createElement('button');
+  soundBtn.type = 'button';
+  soundBtn.className = `btn btn-sm ${soundEnabled ? 'btn-secondary' : 'btn-ghost'}`;
+  soundBtn.setAttribute('aria-pressed', String(soundEnabled));
+  soundBtn.setAttribute('aria-label', soundEnabled ? 'Mute rest timer chime' : 'Enable rest timer chime');
+  soundBtn.textContent = soundEnabled ? '🔔' : '🔇';
+  soundBtn.addEventListener('click', () => {
+    state.settings.soundEnabled = !(state.settings.soundEnabled !== false);
+    if (state.settings.soundEnabled) unlockAudio();
+    persist(state.settings.soundEnabled ? 'Timer chime on' : 'Timer muted');
+    rerender();
+  });
+  presetWrap.appendChild(soundBtn);
+
   const stopBtn = document.createElement('button');
   stopBtn.type = 'button';
   stopBtn.className = 'btn btn-ghost btn-sm';
@@ -141,8 +252,8 @@ export function renderWorkoutView(container, { ctx, persist, rerender }) {
     if (restInterval) clearInterval(restInterval);
     restInterval = null;
     restRunning = false;
-    restRemaining = state.settings.defaultRestSeconds || 90;
-    clockEl.textContent = formatClock(restRemaining);
+    restEndTime = 0;
+    clockEl.textContent = formatClock(state.settings.defaultRestSeconds || 90);
   });
   presetWrap.appendChild(stopBtn);
 
@@ -155,7 +266,8 @@ export function renderWorkoutView(container, { ctx, persist, rerender }) {
 
   function refreshFooterSummary() {
     const stats = calculateWorkoutStats(draft.exercises);
-    footerSummaryEl.textContent = `${stats.completedSets} / ${stats.totalSets} sets checked · Volume: ${stats.totalVolume.toLocaleString()} ${unit}`;
+    const savedHint = stats.completedSets > 0 ? ' · Draft auto-saved' : '';
+    footerSummaryEl.textContent = `${stats.completedSets} / ${stats.totalSets} sets checked · Volume: ${stats.totalVolume.toLocaleString()} ${unit}${savedHint}`;
   }
 
   draft.exercises.forEach((ex, exIdx) => {
@@ -177,11 +289,87 @@ export function renderWorkoutView(container, { ctx, persist, rerender }) {
       titleWrap.appendChild(prevEl);
     }
 
+    const headRight = document.createElement('div');
+    headRight.className = 'exercise-head-right';
     const targetEl = document.createElement('span');
     targetEl.className = 'exercise-target tabular';
     targetEl.textContent = `${ex.targetSets} × ${ex.repRange}`;
-    head.append(titleWrap, targetEl);
+
+    const swapToggleBtn = document.createElement('button');
+    swapToggleBtn.type = 'button';
+    swapToggleBtn.className = 'btn btn-ghost btn-xs';
+    swapToggleBtn.textContent = swapOpenIndex === exIdx ? 'Close' : 'Swap';
+    swapToggleBtn.setAttribute('aria-expanded', String(swapOpenIndex === exIdx));
+    swapToggleBtn.addEventListener('click', () => {
+      swapOpenIndex = swapOpenIndex === exIdx ? null : exIdx;
+      rerender();
+    });
+
+    headRight.append(targetEl, swapToggleBtn);
+    head.append(titleWrap, headRight);
     card.appendChild(head);
+
+    // Inline Swap Drawer (when machine is taken!)
+    if (swapOpenIndex === exIdx) {
+      const swapBox = document.createElement('div');
+      swapBox.className = 'swap-box';
+
+      const swapLabel = document.createElement('label');
+      swapLabel.htmlFor = `swap-input-${exIdx}`;
+      swapLabel.textContent = 'Machine taken? Swap for this session:';
+
+      const swapInput = document.createElement('input');
+      swapInput.id = `swap-input-${exIdx}`;
+      swapInput.type = 'text';
+      swapInput.className = 'input';
+      swapInput.placeholder = 'Type replacement exercise (e.g. Dumbbell Bench Press)';
+
+      const quickRow = document.createElement('div');
+      quickRow.className = 'quick-swap-row';
+      QUICK_SWAP_IDEAS.slice(0, 4).forEach((idea) => {
+        const pill = document.createElement('button');
+        pill.type = 'button';
+        pill.className = 'pill-btn';
+        pill.textContent = idea;
+        pill.addEventListener('click', () => {
+          swapInput.value = idea;
+        });
+        quickRow.appendChild(pill);
+      });
+
+      const swapActions = document.createElement('div');
+      swapActions.className = 'row-actions';
+
+      const applySwapBtn = document.createElement('button');
+      applySwapBtn.type = 'button';
+      applySwapBtn.className = 'btn btn-primary btn-sm';
+      applySwapBtn.textContent = 'Apply Swap';
+      applySwapBtn.addEventListener('click', () => {
+        if (!swapInput.value.trim()) return;
+        swapExerciseInDraft(draft, exIdx, swapInput.value, state.workoutLogs);
+        swapOpenIndex = null;
+        persistDraft('Exercise swapped');
+        rerender();
+      });
+      swapActions.appendChild(applySwapBtn);
+
+      if (draft.exercises.length > 1) {
+        const removeExBtn = document.createElement('button');
+        removeExBtn.type = 'button';
+        removeExBtn.className = 'btn btn-danger btn-sm';
+        removeExBtn.textContent = 'Remove Exercise';
+        removeExBtn.addEventListener('click', () => {
+          removeExerciseFromDraft(draft, exIdx);
+          swapOpenIndex = null;
+          persistDraft('Exercise removed');
+          rerender();
+        });
+        swapActions.appendChild(removeExBtn);
+      }
+
+      swapBox.append(swapLabel, swapInput, quickRow, swapActions);
+      card.appendChild(swapBox);
+    }
 
     // Column Header
     const colHead = document.createElement('div');
@@ -228,15 +416,18 @@ export function renderWorkoutView(container, { ctx, persist, rerender }) {
       wMinus.addEventListener('click', () => {
         setObj.weight = stepWeight(setObj.weight, -1, unit);
         wInput.value = String(setObj.weight);
+        persistDraft();
         refreshFooterSummary();
       });
       wPlus.addEventListener('click', () => {
         setObj.weight = stepWeight(setObj.weight, 1, unit);
         wInput.value = String(setObj.weight);
+        persistDraft();
         refreshFooterSummary();
       });
       wInput.addEventListener('input', () => {
         setObj.weight = parseNullableNumber(wInput.value);
+        persistDraft();
         refreshFooterSummary();
       });
       weightStep.append(wMinus, wInput, wPlus);
@@ -266,16 +457,19 @@ export function renderWorkoutView(container, { ctx, persist, rerender }) {
         const cur = typeof setObj.reps === 'number' ? setObj.reps : 10;
         setObj.reps = Math.max(0, cur - 1);
         rInput.value = String(setObj.reps);
+        persistDraft();
         refreshFooterSummary();
       });
       rPlus.addEventListener('click', () => {
         const cur = typeof setObj.reps === 'number' ? setObj.reps : 9;
         setObj.reps = cur + 1;
         rInput.value = String(setObj.reps);
+        persistDraft();
         refreshFooterSummary();
       });
       rInput.addEventListener('input', () => {
         setObj.reps = parseNullableNumber(rInput.value);
+        persistDraft();
         refreshFooterSummary();
       });
       repsStep.append(rMinus, rInput, rPlus);
@@ -291,6 +485,7 @@ export function renderWorkoutView(container, { ctx, persist, rerender }) {
         setObj.done = !setObj.done;
         checkBtn.setAttribute('aria-pressed', String(setObj.done));
         row.classList.toggle('is-done', setObj.done);
+        persistDraft();
         if (setObj.done) {
           startRest(state.settings.defaultRestSeconds || 90);
         }
@@ -312,9 +507,9 @@ export function renderWorkoutView(container, { ctx, persist, rerender }) {
     addSetBtn.addEventListener('click', () => {
       const last = ex.sets[ex.sets.length - 1] || { weight: null, reps: 10 };
       ex.sets.push({ weight: last.weight, reps: last.reps, done: false });
+      persistDraft();
       rerender();
     });
-
     exActions.appendChild(addSetBtn);
 
     if (ex.sets.length > 1) {
@@ -324,6 +519,7 @@ export function renderWorkoutView(container, { ctx, persist, rerender }) {
       rmSetBtn.textContent = '− Set';
       rmSetBtn.addEventListener('click', () => {
         ex.sets.pop();
+        persistDraft();
         rerender();
       });
       exActions.appendChild(rmSetBtn);
@@ -339,13 +535,100 @@ export function renderWorkoutView(container, { ctx, persist, rerender }) {
     noteInput.value = ex.note || '';
     noteInput.addEventListener('input', () => {
       draft.exercises[exIdx].note = noteInput.value;
+      persistDraft();
     });
 
     card.append(exActions, noteInput);
     container.appendChild(card);
   });
 
-  // 4. Finish & Save Card
+  // 4. Add Exercise On-The-Fly Card
+  const addCard = document.createElement('section');
+  addCard.className = 'card';
+  if (!addExerciseOpen) {
+    const openAddBtn = document.createElement('button');
+    openAddBtn.type = 'button';
+    openAddBtn.className = 'btn btn-secondary btn-block';
+    openAddBtn.textContent = '+ Add Exercise to This Session';
+    openAddBtn.addEventListener('click', () => {
+      addExerciseOpen = true;
+      rerender();
+    });
+    addCard.appendChild(openAddBtn);
+  } else {
+    const addTitle = document.createElement('h2');
+    addTitle.className = 'card-title';
+    addTitle.textContent = 'Add Extra Exercise';
+
+    const addGrid = document.createElement('div');
+    addGrid.className = 'field-grid';
+
+    const nameField = document.createElement('div');
+    nameField.className = 'field field-full';
+    const nameLbl = document.createElement('label');
+    nameLbl.htmlFor = 'add-ex-name';
+    nameLbl.textContent = 'Exercise Name';
+    const nameIn = document.createElement('input');
+    nameIn.id = 'add-ex-name';
+    nameIn.type = 'text';
+    nameIn.className = 'input';
+    nameIn.placeholder = 'e.g. Cable Biceps Curl or Back Extension';
+    nameField.append(nameLbl, nameIn);
+
+    const setsField = document.createElement('div');
+    setsField.className = 'field';
+    const setsLbl = document.createElement('label');
+    setsLbl.htmlFor = 'add-ex-sets';
+    setsLbl.textContent = 'Sets';
+    const setsIn = document.createElement('input');
+    setsIn.id = 'add-ex-sets';
+    setsIn.type = 'text';
+    setsIn.inputMode = 'numeric';
+    setsIn.className = 'input tabular';
+    setsIn.value = '3';
+    setsField.append(setsLbl, setsIn);
+
+    const repField = document.createElement('div');
+    repField.className = 'field';
+    const repLbl = document.createElement('label');
+    repLbl.htmlFor = 'add-ex-reps';
+    repLbl.textContent = 'Rep Range';
+    const repIn = document.createElement('input');
+    repIn.id = 'add-ex-reps';
+    repIn.type = 'text';
+    repIn.className = 'input';
+    repIn.value = '10-12';
+    repField.append(repLbl, repIn);
+
+    addGrid.append(nameField, setsField, repField);
+
+    const addRow = document.createElement('div');
+    addRow.className = 'row-actions';
+    const confirmAdd = document.createElement('button');
+    confirmAdd.type = 'button';
+    confirmAdd.className = 'btn btn-primary btn-sm';
+    confirmAdd.textContent = 'Add Exercise';
+    confirmAdd.addEventListener('click', () => {
+      if (!nameIn.value.trim()) return;
+      addExerciseToDraft(draft, nameIn.value, setsIn.value, repIn.value, state.workoutLogs);
+      addExerciseOpen = false;
+      persistDraft('Exercise added');
+      rerender();
+    });
+    const cancelAdd = document.createElement('button');
+    cancelAdd.type = 'button';
+    cancelAdd.className = 'btn btn-ghost btn-sm';
+    cancelAdd.textContent = 'Cancel';
+    cancelAdd.addEventListener('click', () => {
+      addExerciseOpen = false;
+      rerender();
+    });
+    addRow.append(confirmAdd, cancelAdd);
+    addCard.append(addTitle, addGrid, addRow);
+  }
+  container.appendChild(addCard);
+
+  // 5. Finish & Save Card
   const finishCard = document.createElement('section');
   finishCard.className = 'card';
   refreshFooterSummary();
@@ -369,33 +652,39 @@ export function renderWorkoutView(container, { ctx, persist, rerender }) {
       date: toLocalDateKey(),
       workoutId: draft.workoutId,
       workoutName: draft.workoutName,
-      exercises: draft.exercises.map((ex) => ({
-        exerciseId: ex.exerciseId,
-        name: ex.name,
-        sets: ex.sets
-          .filter((s) => s.done)
-          .map((s) => ({
-            weight: s.weight,
-            reps: s.reps,
-            done: true,
-          })),
-        note: (ex.note || '').trim(),
-      })).filter((ex) => ex.sets.length > 0),
+      exercises: draft.exercises
+        .map((ex) => ({
+          exerciseId: ex.exerciseId,
+          name: ex.name,
+          sets: ex.sets
+            .filter((s) => s.done)
+            .map((s) => ({
+              weight: s.weight,
+              reps: s.reps,
+              done: true,
+            })),
+          note: (ex.note || '').trim(),
+        }))
+        .filter((ex) => ex.sets.length > 0),
     };
 
     state.workoutLogs.unshift(record);
+    clearWorkoutDraft();
     persist('Workout saved!');
 
     const nextId = suggestNextWorkoutId(state.plan, state.workoutLogs);
     const nextTemplate = workouts.find((w) => w.id === nextId) || workouts[0];
+    swapOpenIndex = null;
+    addExerciseOpen = false;
     ctx.activeWorkoutDraft = buildWorkoutDraft(nextTemplate, state.workoutLogs, toLocalDateKey());
+    saveWorkoutDraft(ctx.activeWorkoutDraft);
     rerender();
   });
 
   finishCard.append(footerSummaryEl, feedbackEl, saveBtn);
   container.appendChild(finishCard);
 
-  // 5. Recent Workout History
+  // 6. Recent Workout History
   const histCard = document.createElement('section');
   histCard.className = 'card';
   const histTitle = document.createElement('h2');

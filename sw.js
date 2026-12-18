@@ -1,4 +1,4 @@
-const CACHE_NAME = 'gym-coach-v1.2';
+const CACHE_NAME = 'gym-coach-v1.3';
 
 const PRECACHE_ASSETS = [
   './',

@@ -1,5 +1,5 @@
 import { toLocalDateKey } from './core/schema.js';
-import { loadState, saveState } from './core/storage.js';
+import { loadState, loadWorkoutDraft, saveState } from './core/storage.js';
 import { renderTodayView } from './ui/today-view.js';
 import { renderMealsView } from './ui/meals-view.js';
 import { renderWorkoutView } from './ui/workout-view.js';
@@ -12,7 +12,7 @@ const appCtx = {
   state: loadState(),
   activeTab: 'today',
   selectedDate: toLocalDateKey(),
-  activeWorkoutDraft: null,
+  activeWorkoutDraft: loadWorkoutDraft(),
   statusTimer: null,
 };
 

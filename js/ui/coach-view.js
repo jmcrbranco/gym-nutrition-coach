@@ -4,7 +4,7 @@ import {
   parseAndDiffPlanImport,
 } from '../core/coach-sync.js';
 import { shiftDateKey, toLocalDateKey } from '../core/schema.js';
-import { parseBackup, resetState, serializeBackup } from '../core/storage.js';
+import { clearWorkoutDraft, parseBackup, resetState, serializeBackup } from '../core/storage.js';
 
 let weeklyNoteDraft = '';
 let importRawDraft = '';
@@ -235,6 +235,7 @@ export function renderCoachView(container, { ctx, persist, rerender, flashStatus
     if (!pendingPlanPreview?.ok || !pendingPlanPreview.normalized) return;
     ctx.state = applyImportedPlan(ctx.state, pendingPlanPreview.normalized);
     ctx.activeWorkoutDraft = null;
+    clearWorkoutDraft();
     importRawDraft = '';
     pendingPlanPreview = null;
     persist('Plan updated!');

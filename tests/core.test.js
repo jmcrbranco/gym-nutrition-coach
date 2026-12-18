@@ -5,12 +5,23 @@ import {
   validateAppState,
   validatePlan,
 } from '../js/core/schema.js';
-import { loadState, parseBackup, saveState, serializeBackup } from '../js/core/storage.js';
 import {
+  clearWorkoutDraft,
+  loadState,
+  loadWorkoutDraft,
+  parseBackup,
+  saveState,
+  saveWorkoutDraft,
+  serializeBackup,
+} from '../js/core/storage.js';
+import {
+  addExerciseToDraft,
   buildWorkoutDraft,
   calculateWorkoutStats,
+  removeExerciseFromDraft,
   stepWeight,
   suggestNextWorkoutId,
+  swapExerciseInDraft,
 } from '../js/core/workout-helpers.js';
 import {
   averageNumbers,
@@ -274,6 +285,45 @@ test('supplements track daily adherence and appear in weekly check-in report', (
   const report = buildWeeklyCheckInReport(state, { endDateKey: '2026-12-18' });
   assert(report.includes('Creatine 5g 1/7'), 'report summarizes creatine adherence');
   assert(report.includes('Magnesium Bisglycinate 1/7'), 'report summarizes magnesium adherence');
+});
+
+test('active workout draft auto-saves to storage and supports swap/add/remove exercise', () => {
+  const mem = createMemoryStorage();
+  const state = createDefaultState();
+  state.workoutLogs.push({
+    id: '2026-12-15T18:00:00Z',
+    date: '2026-12-15',
+    workoutId: 'upper-a',
+    workoutName: 'Upper A',
+    exercises: [
+      {
+        exerciseId: 'dumbbell-bench-press',
+        name: 'Dumbbell Bench Press',
+        sets: [{ weight: 28, reps: 10, done: true }],
+        note: '',
+      },
+    ],
+  });
+
+  const draft = buildWorkoutDraft(state.plan.workouts[1], state.workoutLogs, '2026-12-18');
+  assert(swapExerciseInDraft(draft, 0, 'Dumbbell Bench Press', state.workoutLogs), 'swap succeeds');
+  assertEqual(draft.exercises[0].name, 'Dumbbell Bench Press', 'swapped name');
+  assertEqual(draft.exercises[0].sets[0].weight, 28, 'swapped exercise pre-fills past weight');
+
+  const beforeLen = draft.exercises.length;
+  assert(addExerciseToDraft(draft, 'Cable Biceps Curl', 3, '12-15', state.workoutLogs), 'add succeeds');
+  assertEqual(draft.exercises.length, beforeLen + 1, 'added exercise count');
+
+  saveWorkoutDraft(draft, mem);
+  const restoredDraft = loadWorkoutDraft(mem);
+  assertEqual(restoredDraft.exercises[0].name, 'Dumbbell Bench Press', 'draft persisted across reload');
+  assertEqual(restoredDraft.exercises.length, beforeLen + 1, 'added exercise persisted');
+
+  assert(removeExerciseFromDraft(restoredDraft, restoredDraft.exercises.length - 1), 'remove succeeds');
+  assertEqual(restoredDraft.exercises.length, beforeLen, 'removed exercise count');
+
+  clearWorkoutDraft(mem);
+  assertEqual(loadWorkoutDraft(mem), null, 'draft cleared cleanly');
 });
 
 async function runAll() {

@@ -337,6 +337,7 @@ export function createDefaultState() {
     settings: {
       weightUnit: 'kg',
       defaultRestSeconds: 90,
+      soundEnabled: true,
     },
     plan: createStarterPlan(),
     dailyLogs: {},
@@ -633,6 +634,7 @@ export function validateAppState(raw) {
     raw.settings.defaultRestSeconds <= 300
       ? Math.round(raw.settings.defaultRestSeconds)
       : 90;
+  const soundEnabled = raw.settings?.soundEnabled !== false;
 
   const cleanDailyLogs = {};
   for (const [dateKey, entry] of Object.entries(raw.dailyLogs)) {
@@ -686,6 +688,7 @@ export function validateAppState(raw) {
       settings: {
         weightUnit: unit,
         defaultRestSeconds: restSec,
+        soundEnabled,
       },
       plan: planCheck.normalized,
       dailyLogs: cleanDailyLogs,
